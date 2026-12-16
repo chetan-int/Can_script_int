@@ -26,7 +26,7 @@ SEND_STARTUP_FRAME: bool = False    # True = send one startup frame on connect
 
 USE_ID: bool = True                 # True = use CAN_ID & treat terminal input as data bytes
 CAN_ID: int = 0x18DAF111                 # Hardcoded CAN ID (e.g., * 0x7E8 * / 0x7DF for STD or 0x18DAF10E / 0x18DB33F1 / * 0x18DAF111 * for EXT)
-ID_EXTENDED: bool = False           # False = Standard (11-bit); True = Extended (29-bit)
+ID_EXTENDED: bool = True           # False = Standard (11-bit); True = Extended (29-bit)
 DEFAULT_EXTENDED_ID: bool = False   # Used when USE_ID is False and std/ext is omitted
 
 STARTUP_ID: int = 0x18DAF111
@@ -183,8 +183,8 @@ def TriggerCANMessage(
     # raw_bytes = bytes(data)
     iso_tp_data = build_isotp_single_frame(data)
     msg = can.Message(
-        arbitration_id=0x18DAF111, #arb_id,
-        is_extended_id=True, #is_extended,
+        arbitration_id= arb_id, #0x18DAF111,
+        is_extended_id=is_extended, #True, #
         data=iso_tp_data, #raw_bytes,
     )
     bus.send(msg, timeout=timeout)
@@ -967,8 +967,8 @@ class Simulator:
             logger.info("[%s] [NO TX] Unhandled or unsupported command: [%s]", _now_ts(), cmd_str)
             return
 
-        is_ext = True #msg.is_extended_id or (self.state.protocol_code in {"7", "9", "A"})
-        resp_id = 0x18DAF111 #if is_ext else 0x7E8
+        is_ext = bool(msg.is_extended_id) #msg.is_extended_id or (self.state.protocol_code in {"7", "9", "A"}) #True
+        resp_id = CAN_ID if is_ext else 0x7E8 #
         tx_msg = self._build_can_message(raw_bytes, arb_id=resp_id, is_extended=is_ext)
         if tx_msg is None:
             return
