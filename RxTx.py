@@ -35,7 +35,7 @@ STARTUP_DATA: Tuple[int, ...] = (0x01, 0x0C)
 
 MICROCHIP_VID = 0x04D8
 USBCAN_PID = 0x0053
-CAN1_CHANNEL = 0
+CAN1_CHANNEL = 1
 DEFAULT_CHANNEL = CAN1_CHANNEL
 USB_POLL_INTERVAL_S = 0.5
 # ===========================================================================
@@ -171,6 +171,38 @@ def parse_terminal_frame(line: str) -> Tuple[int, bool, bytes]:
 
     return _validate_id_and_bytes(arb_id, is_extended, byte_tokens)
 
+def select_active_channel(bitrate: int = 500000, wait_s: float = 0.25) -> int:
+    """Try channel 0 then 1 by sending OBD 01 00; return the channel that replies."""
+    for ch in (0, 1):
+        bus = None
+        try:
+            bus = can.interface.Bus(
+                interface="canalystii",
+                channel=ch,
+                bitrate=bitrate,
+            )
+            req = can.Message(
+                arbitration_id=0x18DB33F1 if ID_EXTENDED else 0x7DF,
+                is_extended_id=ID_EXTENDED,
+                data=build_isotp_single_frame((0x01, 0x00)),
+            )
+            bus.send(req, timeout=0.2)
+
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                msg = bus.recv(timeout=max(0.02, deadline - time.monotonic()))
+                if msg is not None and not getattr(msg, "is_tx", False) and len(msg.data) > 0:
+                    return ch
+        except Exception:
+            pass
+        finally:
+            if bus is not None:
+                try:
+                    bus.shutdown()
+                except Exception:
+                    pass
+
+    return DEFAULT_CHANNEL
 
 def TriggerCANMessage(
     bus: can.BusABC,
@@ -673,7 +705,7 @@ class VehicleMode01Engine:
         if pid == 0xA5:
             return f"01 {_clamp_u8(_vary(16.0, 2.0, 2.0, 60.0)):02X} 00 00"
         if pid == 0xA6:
-            km_tenths = int(_vary(12450.5, 0.8, 0.0, 999999.0) * 10)
+            km_tenths = (12450 + 10) #int(_vary(12450.5, 0.8, 0.0, 999999.0) * 10)
             b0 = (km_tenths >> 24) & 0xFF
             b1 = (km_tenths >> 16) & 0xFF
             b2 = (km_tenths >> 8) & 0xFF
@@ -736,6 +768,20 @@ class VehicleMode01Engine:
         if pid == 0x02:
             return "00 00" if self.cleared_dtc else "01 03"
         return self.encode_mode01_bytes(pid_hex)
+
+    # def encode_mode22_bytes(self, pid_hex: str) -> Optional[str]:
+    #     pid = int(pid_hex, 16)
+    #     if not (0xF400 <= pid <= 0xF4FF):
+    #         return None
+      
+    #     if pid == 0xF40C:
+    #         km_tenths = (12450 + 10) 
+    #         b0 = (km_tenths >> 24) & 0xFF
+    #         b1 = (km_tenths >> 16) & 0xFF
+    #         b2 = (km_tenths >> 8) & 0xFF
+    #         b3 = km_tenths & 0xFF
+    #         return f"{b0:02X} {b1:02X} {b2:02X} {b3:02X}"
+
     #============================================================================
     #
     #============================================================================
@@ -902,6 +948,16 @@ class Simulator:
                 return self._format_can_reply(resp_id, payload), raw_bytes
             return "NO DATA", []
 
+        # if compact.startswitch("22") and len(compact) in {4,6}:
+        #     pid_hex = compact[2:4]
+        #     frame_hex = compact[4:6] if len(compact) == 6 else "00"
+        #     data_ff_bytes = self.state.pid_engine.encode_mode22_bytes(pid_hex, frame_hex)
+        #     if data_ff_bytes is not None:
+        #         payload = f"62 {pid_hex} {frame_hex} {data_ff_bytes}"
+        #         raw_bytes = [int (b, 16) for b in payload.split()]
+        #         return self._format_can_reply(resp_id, payload), raw_bytes
+        #     return "NO DATAA", []
+
         return "NO DATA", []
 
     @staticmethod
@@ -1067,10 +1123,15 @@ def main() -> None:
     parser.add_argument("--bitrate", "-b", type=int, default=500000, help="CAN bitrate in bps (default: 500000)")
     args = parser.parse_args()
 
-    channel: int = int(args.channel) if args.channel.isdigit() else CAN1_CHANNEL
+    # channel: int = int(args.channel) if args.channel.isdigit() else CAN1_CHANNEL
     stop_event = threading.Event()
     sim: Optional[Simulator] = None
 
+    # 1. Resolve bitrate (from CLI args / existing config) first
+    bitrate = args.bitrate if getattr(args, "bitrate", None) else DEFAULT_BITRATE
+
+    # 2. Pick active CAN channel (0 or 1) via 01 00 probe before opening Simulator
+    channel = select_active_channel(bitrate=bitrate)
     try:
         sim = Simulator(
             interface=args.interface,
