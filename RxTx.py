@@ -13,6 +13,8 @@ from typing import Callable, Optional, Tuple
 
 import can
 import libusb_package
+# from save.RxTx2 import get_ui_setting
+# from save.RxTx2 import get_ui_setting
 import usb.core
 import usb.util
 
@@ -35,9 +37,14 @@ STARTUP_DATA: Tuple[int, ...] = (0x01, 0x0C)
 
 MICROCHIP_VID = 0x04D8
 USBCAN_PID = 0x0053
-CAN1_CHANNEL = 1
+CAN1_CHANNEL = 0
 DEFAULT_CHANNEL = CAN1_CHANNEL
 USB_POLL_INTERVAL_S = 0.5
+DEFAULT_BITRATE: int = 500000
+USE_ISOTP_PCI: bool = True
+PAD_TO_8: bool = True
+
+USB_IO_LOCK = threading.Lock()
 # ===========================================================================
 
 PRINT_LOCK = threading.Lock()
@@ -210,17 +217,37 @@ def TriggerCANMessage(
     is_extended: bool,
     data: bytes | list[int],
     timeout: float = 0.2,
+    channel: Optional[int] = None,
 ) -> None:
     """Transmit a Standard (11-bit) or Extended (29-bit) CAN frame and log it."""
-    # raw_bytes = bytes(data)
-    iso_tp_data = build_isotp_single_frame(data)
+    use_pci = USE_ISOTP_PCI #bool(get_ui_setting("use_isotp_pci", True))
+    pad_8 = PAD_TO_8 #bool(get_ui_setting("pad_to_8", True))
+
+    if use_pci:
+        raw_list = list(data)
+        if len(raw_list) == 8 and raw_list[0] <= 7 and (1 + raw_list[0]) <= 8:
+            tx_bytes = bytes(raw_list)
+        else:
+            trimmed = raw_list[:7]
+            frame = [len(trimmed)] + trimmed
+            if pad_8 and len(frame) < 8:
+                frame.extend([0x00] * (8 - len(frame)))
+            tx_bytes = bytes(frame)
+    else:
+        tx_bytes = bytes(list(data)[:8])
+    # iso_tp_data = build_isotp_single_frame(data)
     msg = can.Message(
         arbitration_id= arb_id, #0x18DAF111,
         is_extended_id=is_extended, #True, #
-        data=iso_tp_data, #raw_bytes,
+        data=tx_bytes, #iso_tp_data, #raw_bytes,
+        channel=channel,
     )
-    bus.send(msg, timeout=timeout)
-    logger.info(format_frame_log("TX", arb_id, is_extended, iso_tp_data)) #raw_bytes
+    # bus.send(msg, timeout=timeout)
+    # logger.info(format_frame_log("TX", arb_id, is_extended, iso_tp_data)) #raw_bytes
+    with RX_LOCK:
+        bus.send(msg, timeout=timeout)
+    ch_prefix = f"{format_channel(channel)} " if channel is not None else ""
+    logger.info("%s%s", ch_prefix, format_frame_log("TX", arb_id, is_extended, tx_bytes))
 
 
 def format_channel(ch: int | None) -> str:
@@ -831,6 +858,162 @@ class State:
         varied = _vary(self.voltage_raw, 0.12, 11.5, 14.8)
         return max(0.0, round(varied + self.voltage_cal_offset, 2))
 
+
+@dataclass
+class ChannelResponderConfig:
+    channel: int
+    name: str
+    std_resp_id: int = 0x7E8
+    ext_resp_id: int = 0x18DAF111
+    allowed_service_ids: set[int] = field(default_factory=lambda: {0x01, 0x02})
+    # Optional: restrict supported PIDs per channel (None = allow all supported PIDs)
+    allowed_pids: Optional[set[int]] = None
+    state: State = field(default_factory=State)
+
+
+class DualChannelCanResponder:
+    """Simultaneously receives on CAN1 (ch 0) and CAN2 (ch 1) and replies per channel."""
+
+    def __init__(
+        self,
+        interface: str = "canalystii",
+        bitrate: int = 500000,
+        ch0_cfg: Optional[ChannelResponderConfig] = None,
+        ch1_cfg: Optional[ChannelResponderConfig] = None,
+    ) -> None:
+        self.interface = interface
+        self.bitrate = bitrate
+        self.channels: dict[int, ChannelResponderConfig] = {
+            0: ch0_cfg or ChannelResponderConfig(channel=0, name="CAN1"),
+            1: ch1_cfg or ChannelResponderConfig(channel=1, name="CAN2"),
+        }
+        for cfg in self.channels.values():
+            cfg.state.bitrate = bitrate
+
+        detect_waveshare_usb(MICROCHIP_VID, USBCAN_PID)
+        # Open both channels on the CANalyst-II bus so msg.channel identifies 0 vs 1
+        self.bus: can.BusABC = can.interface.Bus(
+            interface=self.interface,
+            channel=(0, 1),
+            bitrate=self.bitrate,
+        )
+
+    def _build_service_pid_reply(self, cfg: ChannelResponderConfig, cmd_bytes: list[int]) -> Optional[list[int]]:
+        """Build OBD response bytes matching the incoming Service ID and PID for this channel."""
+        if len(cmd_bytes) < 2:
+            return None
+
+        service_id = cmd_bytes[0]
+        pid = cmd_bytes[1]
+
+        if service_id not in cfg.allowed_service_ids:
+            return None
+        if cfg.allowed_pids is not None and pid not in cfg.allowed_pids:
+            return None
+
+        cfg.state.pid_engine.step_on_command()
+        pid_hex = f"{pid:02X}"
+
+        if service_id == 0x01:
+            data_hex = cfg.state.pid_engine.encode_mode01_bytes(pid_hex)
+            if not data_hex:
+                return None
+            payload_hex = f"41 {pid_hex} {data_hex}"
+            return [int(b, 16) for b in payload_hex.split()]
+
+        if service_id == 0x02:
+            frame_hex = f"{cmd_bytes[2]:02X}" if len(cmd_bytes) >= 3 else "00"
+            ff_hex = cfg.state.pid_engine.encode_mode02_bytes(pid_hex, frame_hex)
+            if not ff_hex:
+                return None
+            payload_hex = f"42 {pid_hex} {frame_hex} {ff_hex}"
+            return [int(b, 16) for b in payload_hex.split()]
+
+        return None
+
+    @staticmethod
+    def _is_j1939_frame(msg: can.Message, cmd_bytes: list[int]) -> bool:
+            """Detect J1939 frames so the responder only listens without transmitting."""
+            raw_data = list(msg.data)
+            # If more than 3 data/command bytes are present, treat as J1939 data traffic
+            if len(raw_data) > 3 or len(cmd_bytes) > 3:
+                return True
+
+            # Extended 29-bit frames that are not standard ISO-TP OBD functional/physical IDs
+            if msg.is_extended_id:
+                pgn = (msg.arbitration_id >> 8) & 0x3FFFF
+                # OBD-II 29-bit functional (0xDB00 / PGN 0xDB00) and physical (0xDA00 / PGN 0xDA00)
+                if pgn not in {0xDB00, 0xDA00}:
+                    return True
+
+            return False
+
+    def handle_frame(self, msg: can.Message) -> None:
+        if getattr(msg, "is_tx", False):
+            return
+
+        ch = msg.channel if msg.channel in self.channels else 0
+        cfg = self.channels[ch]
+        logger.info("%s %s", format_channel(ch), format_rx_frame(msg))
+
+        if not AUTO_RESPOND_ON_RX: #bool(get_ui_setting("auto_respond_on_rx", AUTO_RESPOND_ON_RX)):
+            return
+
+        cmd_bytes = Simulator._extract_cmd_bytes(msg)
+        if not cmd_bytes:
+            return
+
+        raw_reply = self._build_service_pid_reply(cfg, cmd_bytes)
+        if not raw_reply:
+            hex_bytes = " ".join(f"{b:02X}" for b in cmd_bytes)
+            if self._is_j1939_frame(msg, cmd_bytes):
+                log(f"                       {format_channel(ch)} [J1939 LISTEN ONLY]",)
+                # logger.info(
+                #     "[%s] %s [J1939 LISTEN ONLY]",
+                #     _now_ts(),
+                #     format_channel(ch),
+                # )
+            else:
+                logger.info(
+                    "[%s] %s [NO TX] Unsupported Service/PID: %s",
+                    _now_ts(),
+                    format_channel(ch),
+                    hex_bytes,
+                )
+            return
+
+        is_ext = bool(msg.is_extended_id)
+        resp_id = cfg.ext_resp_id if is_ext else cfg.std_resp_id
+        frame_data = build_isotp_single_frame(raw_reply[:7])
+
+        tx_msg = can.Message(
+            channel=ch,  # Critical: routes TX to CAN1 (0) or CAN2 (1)
+            arbitration_id=resp_id,
+            is_extended_id=is_ext,
+            data=frame_data,
+        )
+        with USB_IO_LOCK:
+            self.bus.send(tx_msg, timeout=0.2)
+        logger.info("%s %s", format_channel(ch), format_frame_log("TX", resp_id, is_ext, bytes(frame_data)))
+
+    def run(self, poll_timeout: float = 0.1) -> None:
+        logger.info("Dual-channel responder active on CAN1 (ch 0) & CAN2 (ch 1) at %d bps (Ctrl+C to stop)...", self.bitrate)
+        try:
+            while True:
+                with USB_IO_LOCK:
+                    msg = self.bus.recv(timeout=poll_timeout)
+                if msg is not None:
+                    self.handle_frame(msg)
+        except KeyboardInterrupt:
+            logger.info("Stopping dual-channel responder on Ctrl+C...")
+
+    def shutdown(self) -> None:
+        with USB_IO_LOCK:
+            try:
+                self.bus.shutdown()
+            finally:
+                logger.info("[DualChannel] Bus closed.")
+
 def build_isotp_single_frame(payload: list[int] | bytes | bytearray) -> list[int]:
     data = list(payload)
     if not 1 <= len(data) <= 7:
@@ -840,12 +1023,12 @@ def build_isotp_single_frame(payload: list[int] | bytes | bytearray) -> list[int
     return frame
 
 class Simulator:
-    """Receives commands on CAN1 (ch 0), builds matching responses, and transmits via TriggerCANMessage."""
+    """Receives commands on CAN1 (ch 0) and CAN2 (ch 1), builds matching responses, and transmits via TriggerCANMessage."""
 
     def __init__(
         self,
         interface: str = "canalystii",
-        channel: int = CAN1_CHANNEL,
+        channel: int | tuple[int, ...] = (0, 1), #= CAN1_CHANNEL,
         bitrate: int = 500000,
         use_isotp_pci: bool = False,
         pad_to_8: bool = False,
@@ -860,9 +1043,10 @@ class Simulator:
         self.state = State(bitrate=bitrate)
         detect_waveshare_usb(MICROCHIP_VID, USBCAN_PID)
         self.apply_protocol_bitrate(self.state.protocol_code, force_reopen=True)
+        ch_label = "CAN1 (ch 0) & CAN2 (ch 1)" if isinstance(self.channel, tuple) else format_channel(self.channel)
         logger.info(
             "Listening and responding on %s at %d bps.",
-            format_channel(self.channel),
+            ch_label, #format_channel(self.channel),
             self.state.bitrate,
         )
 
@@ -1003,9 +1187,12 @@ class Simulator:
         #     return
         if getattr(msg, "is_tx", False):
             return  
-        
-        rx_ch = msg.channel if msg.channel is not None else self.channel
+
+        default_ch = self.channel[0] if isinstance(self.channel, tuple) else self.channel
+        rx_ch = msg.channel if msg.channel is not None else default_ch
         logger.info("%s %s", format_channel(rx_ch), format_rx_frame(msg))
+        # rx_ch = msg.channel if msg.channel is not None else self.channel
+        # logger.info("%s %s", format_channel(rx_ch), format_rx_frame(msg))
 
         if not AUTO_RESPOND_ON_RX:
             return
@@ -1029,18 +1216,35 @@ class Simulator:
         if tx_msg is None:
             return
 
-        TriggerCANMessage(self.bus, tx_msg.arbitration_id, tx_msg.is_extended_id, bytes(tx_msg.data), timeout=0.2)
+        TriggerCANMessage(
+            self.bus,
+            tx_msg.arbitration_id,
+            tx_msg.is_extended_id,
+            bytes(tx_msg.data),
+            timeout=0.2,
+            channel=rx_ch,
+        )
 
     def run_can_responder(self, poll_timeout: float = 0.2, stop_event: Optional[threading.Event] = None) -> None:
         """Continuously listen on CAN1 and reply on the same channel."""
         if self.bus is None:
             raise RuntimeError("CAN1 bus is not initialized.")
-        logger.info("Waiting for incoming CAN frames on %s (Ctrl+C to stop)...", format_channel(self.channel))
-        while stop_event is None or not stop_event.is_set():
-            with RX_LOCK:
-                msg = self.bus.recv(timeout=poll_timeout)
-            if msg is not None:
-                self.handle_rx_message(msg)
+        ch_label = "CAN1 (ch 0) & CAN2 (ch 1)" if isinstance(self.channel, tuple) else format_channel(self.channel)
+        logger.info("Waiting for incoming CAN frames on %s (Ctrl+C to stop)...", ch_label)
+        try:
+            while True:
+                with RX_LOCK:
+                    msg = self.bus.recv(timeout=poll_timeout)
+                if msg is not None:
+                    self.handle_rx_message(msg)
+        except KeyboardInterrupt:
+            logger.info("Stopping responder on Ctrl+C...")
+        # logger.info("Waiting for incoming CAN frames on %s (Ctrl+C to stop)...", format_channel(self.channel))
+        # while stop_event is None or not stop_event.is_set():
+        #     with RX_LOCK:
+        #         msg = self.bus.recv(timeout=poll_timeout)
+        #     if msg is not None:
+        #         self.handle_rx_message(msg)
 
 
 def rx_worker(bus: can.BusABC, stop_event: threading.Event, sim: Optional[Simulator] = None) -> None:
@@ -1117,25 +1321,48 @@ def terminal_tx_loop(bus: can.BusABC, stop_event: threading.Event) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CAN Responder + USB-CAN TX/RX Logger")
+    parser = argparse.ArgumentParser(description="Dual-Channel CAN Responder + USB-CAN TX/RX Logger")
     parser.add_argument("--interface", "-i", default="canalystii", help="python-can interface (default: canalystii)")
-    parser.add_argument("--channel", "-c", default=str(CAN1_CHANNEL), help="CAN channel index (default: 0)")
-    parser.add_argument("--bitrate", "-b", type=int, default=500000, help="CAN bitrate in bps (default: 500000)")
+    # parser.add_argument("--channel", "-c", default=str(CAN1_CHANNEL), help="CAN channel index (default: 0)")
+    parser.add_argument("--bitrate", "-b", type=int, default=DEFAULT_BITRATE, help="CAN bitrate in bps (default: 500000)")
     args = parser.parse_args()
 
+    # bitrate: int = args.bitrate if args.bitrate and args.bitrate > 0 else DEFAULT_BITRATE
     # channel: int = int(args.channel) if args.channel.isdigit() else CAN1_CHANNEL
     stop_event = threading.Event()
     sim: Optional[Simulator] = None
 
     # 1. Resolve bitrate (from CLI args / existing config) first
-    bitrate = args.bitrate if getattr(args, "bitrate", None) else DEFAULT_BITRATE
-
+    # bitrate = args.bitrate if getattr(args, "bitrate", None) else DEFAULT_BITRATE
     # 2. Pick active CAN channel (0 or 1) via 01 00 probe before opening Simulator
-    channel = select_active_channel(bitrate=bitrate)
+    # channel = select_active_channel(bitrate=bitrate)
+
+    dual: Optional[DualChannelCanResponder] = None
+    try:
+        dual = DualChannelCanResponder(
+            interface=args.interface,
+            bitrate=args.bitrate,
+            ch0_cfg=ChannelResponderConfig(channel=0, name="CAN1", std_resp_id=0x7E8, ext_resp_id=0x18DAF111),
+            ch1_cfg=ChannelResponderConfig(channel=1, name="CAN2", std_resp_id=0x7E9, ext_resp_id=0x18DAF112),
+        )
+        dual.run(poll_timeout=0.1)
+    except KeyboardInterrupt:
+        logger.info("Stopping on Ctrl+C...")
+    except Exception as exc:
+        logger.error("Error running dual-channel CAN responder: %s", exc)
+    finally:
+        if dual is not None:
+            dual.shutdown()
+        logger.info("Session finished. Log written to- can_session_RxTx.log")
+    # try:
+    #     dual.run(poll_timeout=0.1)
+    # finally:
+    #     dual.shutdown()
+
     try:
         sim = Simulator(
             interface=args.interface,
-            channel=channel,
+            channel=(0, 1) if args.channel.lower() in {"all", "both", "0,1"} else channel, #channel=channel,
             bitrate=args.bitrate,
             use_isotp_pci=False,
             pad_to_8=False,
@@ -1157,7 +1384,8 @@ def main() -> None:
             rx_thread.join(timeout=2.0)
             time.sleep(0.05)
         else:
-            sim.run_can_responder(poll_timeout=0.2, stop_event=stop_event)
+            sim.run_can_responder(poll_timeout=0.2)
+            # sim.run_can_responder(poll_timeout=0.2, stop_event=stop_event)
     except KeyboardInterrupt:
         logger.info("Stopping on Ctrl+C...")
     except Exception as exc:
