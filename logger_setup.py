@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import atexit
 import logging
+from logging.handlers import QueueHandler, QueueListener
+import queue
 import sys
 
 from config import PRINT_LOCK
 
 # ---------------------------------------------------------------------------
-# Logging Setup (Terminal + File, from RxTx.py)
+# Asynchronous Logging Setup (Terminal + File via Background QueueListener)
 # ---------------------------------------------------------------------------
 logger = logging.getLogger("usb_can_txrx")
 logger.setLevel(logging.INFO)
@@ -30,11 +33,19 @@ console_handler.setFormatter(formatter)
 file_handler = logging.FileHandler("can_session_RxTx.log", encoding="utf-8")
 file_handler.setFormatter(formatter)
 
-logger.addHandler(console_handler)
-logger.addHandler(file_handler)
+_log_queue: queue.SimpleQueue = queue.SimpleQueue()
+logger.addHandler(QueueHandler(_log_queue))
+
+_log_listener = QueueListener(
+    _log_queue,
+    console_handler,
+    file_handler,
+    respect_handler_level=True,
+)
+_log_listener.start()
+atexit.register(_log_listener.stop)
 
 
 def log(msg: str) -> None:
     with PRINT_LOCK:
         print(msg, flush=True)
-
