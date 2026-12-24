@@ -34,17 +34,17 @@ class J1939FrameSpec:
     initial_offset_s: float = 0.0
 
 
-@dataclass(frozen=True)
-class J1939BurstSpec:
-    frames: tuple[tuple[int, bytes], ...]
-    interval_s: float
-    inter_frame_delay_s: float = 0.002
-    channel: int = 0
-    is_extended_id: bool = True
-    initial_offset_s: float = 0.0
+# @dataclass(frozen=True)
+# class J1939BurstSpec:
+#     frames: tuple[tuple[int, bytes], ...]
+#     interval_s: float
+#     inter_frame_delay_s: float = 0.002
+#     channel: int = 0
+#     is_extended_id: bool = True
+#     initial_offset_s: float = 0.0
 
 
-ScheduleItem = J1939FrameSpec | J1939BurstSpec
+ScheduleItem = J1939FrameSpec #| J1939BurstSpec
 
 
 DEFAULT_J1939_SCHEDULE: tuple[ScheduleItem, ...] = (

@@ -548,7 +548,7 @@ class VehicleMode01Engine:
 
 @dataclass
 class State:
-    version: str = "v1.5"
+    version: str = "v1.1"
     echo: bool = True
     linefeeds: bool = False
     headers: bool = False

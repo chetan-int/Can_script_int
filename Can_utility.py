@@ -125,38 +125,38 @@ def parse_terminal_frame(line: str) -> Tuple[int, bool, bytes]:
 
     return _validate_id_and_bytes(arb_id, is_extended, byte_tokens)
 
-def select_active_channel(bitrate: int = 500000, wait_s: float = 0.25) -> int:
-    """Try channel 0 then 1 by sending OBD 01 00; return the channel that replies."""
-    for ch in (0, 1):
-        bus = None
-        try:
-            bus = can.interface.Bus(
-                interface="canalystii",
-                channel=ch,
-                bitrate=bitrate,
-            )
-            req = can.Message(
-                arbitration_id=0x18DB33F1 if ID_EXTENDED else 0x7DF,
-                is_extended_id=ID_EXTENDED,
-                data=build_isotp_single_frame((0x01, 0x00)),
-            )
-            bus.send(req, timeout=0.2)
+# def select_active_channel(bitrate: int = 500000, wait_s: float = 0.25) -> int:
+#     """Try channel 0 then 1 by sending OBD 01 00; return the channel that replies."""
+#     for ch in (0, 1):
+#         bus = None
+#         try:
+#             bus = can.interface.Bus(
+#                 interface="canalystii",
+#                 channel=ch,
+#                 bitrate=bitrate,
+#             )
+#             req = can.Message(
+#                 arbitration_id=0x18DB33F1 if ID_EXTENDED else 0x7DF,
+#                 is_extended_id=ID_EXTENDED,
+#                 data=build_isotp_single_frame((0x01, 0x00)),
+#             )
+#             bus.send(req, timeout=0.2)
 
-            deadline = time.monotonic() + wait_s
-            while time.monotonic() < deadline:
-                msg = bus.recv(timeout=max(0.02, deadline - time.monotonic()))
-                if msg is not None and not getattr(msg, "is_tx", False) and len(msg.data) > 0:
-                    return ch
-        except Exception:
-            pass
-        finally:
-            if bus is not None:
-                try:
-                    bus.shutdown()
-                except Exception:
-                    pass
+#             deadline = time.monotonic() + wait_s
+#             while time.monotonic() < deadline:
+#                 msg = bus.recv(timeout=max(0.02, deadline - time.monotonic()))
+#                 if msg is not None and not getattr(msg, "is_tx", False) and len(msg.data) > 0:
+#                     return ch
+#         except Exception:
+#             pass
+#         finally:
+#             if bus is not None:
+#                 try:
+#                     bus.shutdown()
+#                 except Exception:
+#                     pass
 
-    return DEFAULT_CHANNEL
+#     return DEFAULT_CHANNEL
 
 def TriggerCANMessage(
     bus: can.BusABC,
@@ -328,11 +328,7 @@ class DualChannelCanResponder:
             hex_bytes = " ".join(f"{b:02X}" for b in cmd_bytes)
             if self._is_j1939_frame(msg, cmd_bytes):
                 log(f"                       {format_channel(ch)} [J1939 LISTEN ONLY]",)
-                # logger.info(
-                #     "[%s] %s [J1939 LISTEN ONLY]",
-                #     _now_ts(),
-                #     format_channel(ch),
-                # )
+                
             else:
                 logger.info(
                     "[%s] %s [NO TX] Unsupported Service/PID: %s",
@@ -356,16 +352,16 @@ class DualChannelCanResponder:
             self.bus.send(tx_msg, timeout=0.2)
         logger.info("%s %s", format_channel(ch), format_frame_log("TX", resp_id, is_ext, bytes(frame_data)))
 
-    def run(self, poll_timeout: float = 0.1) -> None:
-        logger.info("Dual-channel responder active on CAN1 (ch 0) & CAN2 (ch 1) at %d bps (Ctrl+C to stop)...", self.bitrate)
-        try:
-            while True:
-                with USB_IO_LOCK:
-                    msg = self.bus.recv(timeout=poll_timeout)
-                if msg is not None:
-                    self.handle_frame(msg)
-        except KeyboardInterrupt:
-            logger.info("Stopping dual-channel responder on Ctrl+C...")
+    # def run(self, poll_timeout: float = 0.1) -> None:
+    #     logger.info("Dual-channel responder active on CAN1 (ch 0) & CAN2 (ch 1) at %d bps (Ctrl+C to stop)...", self.bitrate)
+    #     try:
+    #         while True:
+    #             with USB_IO_LOCK:
+    #                 msg = self.bus.recv(timeout=poll_timeout)
+    #             if msg is not None:
+    #                 self.handle_frame(msg)
+    #     except KeyboardInterrupt:
+    #         logger.info("Stopping dual-channel responder on Ctrl+C...")
 
     def shutdown(self) -> None:
         with USB_IO_LOCK:
